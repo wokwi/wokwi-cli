@@ -20,6 +20,7 @@ export type {
   APIError,
   APIEvent,
   APIHello,
+  APIMCUParams,
   APIResponse,
   APIResultError,
   APISDCardExportParams,

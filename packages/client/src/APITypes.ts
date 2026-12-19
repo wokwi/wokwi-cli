@@ -41,6 +41,8 @@ export interface APIEvent<T = any> {
 }
 
 export interface SerialMonitorDataPayload {
+  /** MCU part id of the board that printed the bytes */
+  part: string;
   bytes: number[];
 }
 
@@ -88,10 +90,21 @@ export interface APISDCardParams {
   sizeBytes?: number;
 }
 
+export interface APIMCUParams {
+  /** Diagram part id of the board */
+  part: string;
+  firmware: string | FlashSection[];
+  flashSize?: string;
+  elf?: string;
+}
+
 export interface APISimStartParams {
+  /** A single-board simulation's firmware; with `mcus`, each board's goes in its entry instead */
   firmware?: string | FlashSection[];
   flashSize?: string;
   elf?: string;
+  /** Every board of the diagram, the first board in the diagram first (server feature `multi-mcu`) */
+  mcus?: APIMCUParams[];
   pause?: boolean;
   chips?: string[];
   /** Contents / size of the micro SD card(s) in the diagram */

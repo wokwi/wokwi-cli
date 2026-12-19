@@ -109,8 +109,9 @@ export class APIClient {
     return await this.sendCommand('serial-monitor:listen');
   }
 
-  async serialMonitorWrite(bytes: number[] | Uint8Array) {
+  async serialMonitorWrite(bytes: number[] | Uint8Array, part?: string) {
     return await this.sendCommand('serial-monitor:write', {
+      part,
       bytes: Array.from(bytes),
     });
   }
