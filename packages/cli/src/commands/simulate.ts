@@ -13,18 +13,18 @@ import type { Command } from 'commander';
 import { createWriteStream, existsSync, readFileSync, writeFileSync } from 'fs';
 import path, { join } from 'path';
 import YAML from 'yaml';
-import { ExitCodeError } from '../ExitCodeError.js';
-import { ExpectEngine } from '../ExpectEngine.js';
-import { SimulationInterruptedError } from '../SimulationInterruptedError.js';
-import { SimulationTimeoutError } from '../SimulationTimeoutError.js';
-import { TestScenario } from '../TestScenario.js';
 import { parseConfig } from '../config.js';
 import { DEFAULT_SERVER } from '../constants.js';
 import { idfProjectConfig } from '../esp/idfProjectConfig.js';
+import { ExitCodeError } from '../ExitCodeError.js';
+import { ExpectEngine } from '../ExpectEngine.js';
 import { GDBServer } from '../gdb/GDBServer.js';
 import { HeapMonitor } from '../heapMonitor.js';
 import { displayLintResults } from '../lint/index.js';
 import { loadChips } from '../loadChips.js';
+import { resolveMCUs } from '../mcu/config.js';
+import { MultiBoardSerialOutput } from '../mcu/MultiBoardSerialOutput.js';
+import { requireMultiMCUServer, uploadMCUs } from '../mcu/upload.js';
 import { readVersion } from '../readVersion.js';
 import { DelayCommand } from '../scenario/DelayCommand.js';
 import { ExpectChipOutputCommand } from '../scenario/ExpectChipOutputCommand.js';
@@ -39,20 +39,27 @@ import { WaitSerialCommand } from '../scenario/WaitSerialCommand.js';
 import { WriteSerialCommand } from '../scenario/WriteSerialCommand.js';
 import { resolveSDCards, type SDCardSource } from '../sdcard/config.js';
 import { uploadSDCards, writeBackSDCards } from '../sdcard/upload.js';
+import { SimulationInterruptedError } from '../SimulationInterruptedError.js';
+import { SimulationTimeoutError } from '../SimulationTimeoutError.js';
+import { TestScenario } from '../TestScenario.js';
 import { WebSocketTransport } from '../transport/WebSocketTransport.js';
 import { uploadELF, uploadFirmware } from '../uploadFirmware.js';
 import { checkForCommandTypo } from '../utils/didYouMean.js';
 import { createSerialMonitorWritable } from '../utils/serialMonitorWritable.js';
 import { terminationSignal } from '../utils/terminationSignal.js';
 import { requireToken } from '../utils/token.js';
+import type { WokwiTOML, WokwiTOMLMCU } from '../WokwiConfig.js';
 
 const millis = 1_000_000;
+
+/** A board to simulate; `part` is undefined for a single-board simulation */
+type Board = Omit<WokwiTOMLMCU, 'part'> & { part?: string };
 
 interface SimulateOptions {
   timeout?: string;
   expectText?: string;
   failText?: string;
-  elf?: string;
+  elf: string[];
   gdbServerPort?: string;
   diagramFile?: string;
   interactive?: boolean;
@@ -84,7 +91,12 @@ export function simulateCommand(program: Command): void {
     .option('--timeout <ms>', 'Timeout in milliseconds', '30000')
     .option('--expect-text <string>', 'Expect text in serial output')
     .option('--fail-text <string>', 'Fail if text found in serial output')
-    .option('--elf <path>', 'ELF file to simulate')
+    .option(
+      '--elf <path>',
+      'ELF file to simulate (use <part>=<path> for a board of a [[mcu]] wokwi.toml; repeatable)',
+      collect,
+      [],
+    )
     .option(
       '-g, --gdb-server-port <port>',
       'Listen for gdb on this port and start the simulation paused (default: read from wokwi.toml)',
@@ -143,7 +155,6 @@ async function runSimulation(projectPath: string, options: SimulateOptions, comm
   const { sha, version } = readVersion();
 
   const quiet = options.quiet;
-  const elf = options.elf;
   const expectText = options.expectText;
   const failText = options.failText;
   const interactive = options.interactive;
@@ -201,7 +212,7 @@ async function runSimulation(projectPath: string, options: SimulateOptions, comm
     diagramExists = true;
   }
 
-  if (!elf && !configExists) {
+  if (!options.elf.length && !configExists) {
     console.error(
       chalkTemplate`{red Error:} {yellow wokwi.toml} not found in {yellow ${path.resolve(
         rootDir,
@@ -223,43 +234,62 @@ async function runSimulation(projectPath: string, options: SimulateOptions, comm
     process.exit(1);
   }
 
-  let firmwarePath;
-  let elfPath;
-  let config;
-
+  let config: WokwiTOML | undefined;
   if (configExists) {
     const configData = readFileSync(configPath, 'utf8');
-    config = await parseConfig(configData, rootDir);
-
-    firmwarePath = elf ?? join(rootDir, config.wokwi.firmware);
-    const configElfPath = config.wokwi.elf ? join(rootDir, config.wokwi.elf) : undefined;
-    elfPath = elf ?? configElfPath;
-  } else if (elf) {
-    firmwarePath = elf;
-    elfPath = elf;
-  } else {
-    throw new Error('Internal error: neither elf nor config exists');
+    const parsed = await parseConfig(configData, rootDir);
+    config = parsed.config;
+    for (const warning of parsed.warnings) {
+      console.warn(chalkTemplate`{yellow Warning:} wokwi.toml: ${warning}`);
+    }
   }
 
-  if (!existsSync(firmwarePath)) {
-    const fullPath = path.resolve(firmwarePath);
-    console.error(
-      chalkTemplate`{red Error:} {yellow firmware file} not found: {yellow ${fullPath}}.`,
-    );
-    console.error(
-      chalkTemplate`Please check the {yellow firmware} path in your {yellow wokwi.toml} configuration file.`,
-    );
+  const gdbServerPortFlag = options.gdbServerPort ? parseInt(options.gdbServerPort, 10) : undefined;
+  let mcus: WokwiTOMLMCU[] | undefined;
+  try {
+    mcus = resolveMCUs(rootDir, config?.mcu, {
+      elf: options.elf,
+      gdbServerPort: gdbServerPortFlag,
+    });
+  } catch (err) {
+    console.error(chalkTemplate`{red Error:} ${(err as Error).message}`);
     process.exit(1);
   }
 
-  if (elfPath != null && !existsSync(elfPath)) {
-    const fullPath = path.resolve(elfPath);
-    console.error(chalkTemplate`{red Error:} ELF file not found: {yellow ${fullPath}}.`);
-    console.error(
-      chalkTemplate`Please check the {yellow elf} path in your {yellow wokwi.toml} configuration file.`,
-    );
-    process.exit(1);
+  // A bare --elf replaces a single board's firmware and ELF
+  const elf: string | undefined = options.elf[options.elf.length - 1];
+  const boards: Board[] = mcus ?? [
+    {
+      firmware: elf ?? join(rootDir, config!.wokwi.firmware!),
+      elf: elf ?? (config?.wokwi.elf ? join(rootDir, config.wokwi.elf) : undefined),
+      gdbServerPort: gdbServerPortFlag ?? config?.wokwi.gdbServerPort,
+      rfc2217ServerPort: config?.wokwi.rfc2217ServerPort,
+    },
+  ];
+
+  for (const board of boards) {
+    if (!existsSync(board.firmware)) {
+      const fullPath = path.resolve(board.firmware);
+      console.error(
+        chalkTemplate`{red Error:} {yellow firmware file} not found: {yellow ${fullPath}}.`,
+      );
+      console.error(
+        chalkTemplate`Please check the {yellow firmware} path in your {yellow wokwi.toml} configuration file.`,
+      );
+      process.exit(1);
+    }
+
+    if (board.elf != null && !existsSync(board.elf)) {
+      const fullPath = path.resolve(board.elf);
+      console.error(chalkTemplate`{red Error:} ELF file not found: {yellow ${fullPath}}.`);
+      console.error(
+        chalkTemplate`Please check the {yellow elf} path in your {yellow wokwi.toml} configuration file.`,
+      );
+      process.exit(1);
+    }
   }
+  const [primary] = boards;
+  const elfPath = primary.elf;
   if (heapMonitor && elfPath == null) {
     console.error(
       chalkTemplate`{red Error:} heap monitoring needs the firmware ELF: set {yellow elf} in {yellow wokwi.toml} or pass {yellow --elf}.`,
@@ -280,10 +310,6 @@ async function runSimulation(projectPath: string, options: SimulateOptions, comm
     displayLintResults(lintResult, { quiet });
   }
 
-  const rfc2217ServerPort = config?.wokwi.rfc2217ServerPort;
-  const gdbServerPort = options.gdbServerPort
-    ? parseInt(options.gdbServerPort, 10)
-    : config?.wokwi.gdbServerPort;
   const chips = loadChips(config?.chip ?? [], rootDir);
 
   let sdcards: SDCardSource[];
@@ -312,6 +338,12 @@ async function runSimulation(projectPath: string, options: SimulateOptions, comm
   }
 
   const expectEngine = new ExpectEngine();
+  const serialOutput = new MultiBoardSerialOutput(process.stdout);
+  const mcuParts = mcus?.map(({ part }) => part) ?? [];
+  // The other boards' output, matched by --fail-text
+  const otherBoardEngines = new Map(mcuParts.slice(1).map((part) => [part, new ExpectEngine()]));
+  // Unfinished and held lines are written at exit, as output still arrives while the run winds down
+  process.once('exit', () => serialOutput.flush());
 
   let scenario: TestScenario | undefined;
   if (resolvedScenarioFile) {
@@ -349,15 +381,29 @@ async function runSimulation(projectPath: string, options: SimulateOptions, comm
     process.exit(1);
   };
 
-  let rfc2217Server: RFC2217Server | undefined;
-  let gdbServer: GDBServer | undefined;
+  /** Keyed by part id, undefined for a single board */
+  const rfc2217Servers = new Map<string | undefined, RFC2217Server>();
+  const gdbServers: GDBServer[] = [];
   let simulationStarted = false;
 
   try {
     await client.connected;
+    const serverFeatures = (await hello).features ?? [];
+    if (mcus) {
+      try {
+        requireMultiMCUServer(serverFeatures);
+      } catch (err) {
+        console.error(chalkTemplate`{red Error:} ${(err as Error).message}`);
+        process.exit(1);
+      }
+    }
     await client.fileUpload('diagram.json', diagram);
-    const firmwareParams = await uploadFirmware(client, firmwarePath);
-    const elfName = elfPath != null ? await uploadELF(client, elfPath) : undefined;
+    const firmwareParams = mcus
+      ? { mcus: await uploadMCUs(client, mcus) }
+      : {
+          ...(await uploadFirmware(client, primary.firmware)),
+          elf: elfPath != null ? await uploadELF(client, elfPath) : undefined,
+        };
 
     for (const chip of chips) {
       await client.fileUpload(`${chip.name}.chip.json`, readFileSync(chip.jsonPath, 'utf-8'));
@@ -387,7 +433,10 @@ async function runSimulation(projectPath: string, options: SimulateOptions, comm
       );
     }
     if (failText) {
-      const failTextFound = expectEngine.waitForMatch(failText).then(() => {
+      const engines = [expectEngine, ...otherBoardEngines.values()];
+      const failTextFound = Promise.race(
+        engines.map((engine) => engine.waitForMatch(failText)),
+      ).then(() => {
         console.error(
           chalkTemplate`\n\n{red Error:} Unexpected text found: {yellow "${failText}"}`,
         );
@@ -426,9 +475,12 @@ async function runSimulation(projectPath: string, options: SimulateOptions, comm
 
     await client.serialMonitorListen();
 
-    const serverFeatures = (await hello).features ?? [];
-    const gdbPort = serverFeatures.includes('gdb') ? gdbServerPort : undefined;
-    if (gdbServerPort != null && gdbPort == null) {
+    const gdbBoards = serverFeatures.includes('gdb')
+      ? boards.flatMap(({ part, gdbServerPort }) =>
+          gdbServerPort != null ? [{ part, port: gdbServerPort }] : [],
+        )
+      : [];
+    if (!gdbBoards.length && boards.some(({ gdbServerPort }) => gdbServerPort != null)) {
       console.warn(
         chalkTemplate`{yellow Warning:} this simulation server does not support gdb debugging, ignoring gdbServerPort`,
       );
@@ -446,33 +498,46 @@ async function runSimulation(projectPath: string, options: SimulateOptions, comm
       heapMonitor = undefined;
     }
 
-    if (rfc2217ServerPort) {
-      rfc2217Server = new RFC2217Server();
+    for (const { part, rfc2217ServerPort } of boards) {
+      if (!rfc2217ServerPort) {
+        continue;
+      }
+      const label = part != null ? ` for ${part}` : '';
+      const rfc2217Server = new RFC2217Server();
       rfc2217Server.on('error', (err) => {
-        console.error(`RFC 2217 server error: ${err}`);
+        console.error(`RFC 2217 server${label} error: ${err}`);
       });
       rfc2217Server.on('connected', () => {
         if (!quiet) {
-          console.log('RFC 2217 client connected');
+          console.log(`RFC 2217 client connected${label}`);
         }
       });
       rfc2217Server.on('data', (data) => {
-        void client.serialMonitorWrite(data);
+        void client.serialMonitorWrite(data, part);
       });
       rfc2217Server.listen(rfc2217ServerPort);
+      rfc2217Servers.set(part, rfc2217Server);
       if (!quiet) {
-        console.log(`RFC 2217 server listening on port ${rfc2217ServerPort}`);
+        console.log(`RFC 2217 server${label} listening on port ${rfc2217ServerPort}`);
       }
     }
 
     client.listen('serial-monitor:data', (event: APIEvent<SerialMonitorDataPayload>) => {
+      const { part } = event.payload;
       let { bytes } = event.payload;
-      bytes = scenario?.processSerialBytes(bytes) ?? bytes;
-      process.stdout.write(new Uint8Array(bytes));
+      const otherBoardEngine = otherBoardEngines.get(part);
+      if (otherBoardEngine) {
+        serialOutput.writeOtherBoard(part, bytes);
+        otherBoardEngine.feed(bytes);
+      } else {
+        bytes = scenario?.processSerialBytes(bytes) ?? bytes;
+        serialOutput.writePrimary(bytes);
 
-      serialLogStream?.write(Buffer.from(bytes));
-      expectEngine.feed(bytes);
+        serialLogStream?.write(Buffer.from(bytes));
+        expectEngine.feed(bytes);
+      }
 
+      const rfc2217Server = rfc2217Servers.get(otherBoardEngine ? part : primary.part);
       if (rfc2217Server) {
         for (const byte of bytes) {
           rfc2217Server.write(byte);
@@ -500,10 +565,9 @@ async function runSimulation(projectPath: string, options: SimulateOptions, comm
 
     const { warnings = [] } = await client.simStart({
       ...firmwareParams,
-      elf: elfName,
       chips: chips.map((chip) => chip.name),
       // paused until the heap monitor is armed, so its samples fall on whole intervals
-      pause: scenario != null || gdbPort != null || heapMonitor != null,
+      pause: scenario != null || gdbBoards.length > 0 || heapMonitor != null,
       sdcards: sdcardUpload.params.length ? sdcardUpload.params : undefined,
       coverage: coverageFile != null,
     });
@@ -521,34 +585,37 @@ async function runSimulation(projectPath: string, options: SimulateOptions, comm
       console.warn(chalkTemplate`{yellow Warning:} ${warning}`);
     }
 
-    if (gdbPort != null) {
+    for (const { part, port } of gdbBoards) {
+      const label = part != null ? ` for ${part}` : '';
       const server = new GDBServer();
-      gdbServer = server;
+      gdbServers.push(server);
       const report = (promise: Promise<unknown>) => {
-        promise.catch((err: Error) => console.error(`GDB: ${err.message}`));
+        promise.catch((err: Error) => console.error(`GDB${label}: ${err.message}`));
       };
       server.on('error', (err) => {
-        console.error(`GDB server error: ${err}`);
+        console.error(`GDB server${label} error: ${err}`);
       });
       server.on('connected', () => {
         if (!quiet) {
-          console.log('GDB client connected');
+          console.log(`GDB client connected${label}`);
         }
-        report(client.gdbListen());
+        report(client.gdbListen(part));
       });
       server.on('data', (bytes) => {
-        report(client.gdbWrite(bytes));
+        report(client.gdbWrite(bytes, part));
       });
       server.on('disconnected', () => {
-        report(client.gdbClose());
+        report(client.gdbClose(part));
       });
       client.listen('gdb:data', (event: APIEvent<GDBDataPayload>) => {
-        server.write(Uint8Array.from(event.payload.bytes));
+        if (part == null || event.payload.part === part) {
+          server.write(Uint8Array.from(event.payload.bytes));
+        }
       });
-      server.listen(gdbPort);
+      server.listen(port);
       if (!quiet) {
         console.log(
-          `GDB server listening on port ${gdbPort}. Simulation is paused until gdb connects: target remote localhost:${gdbPort}`,
+          `GDB server${label} listening on port ${port}. Simulation is paused until gdb connects: target remote localhost:${port}`,
         );
       }
     }
@@ -559,7 +626,7 @@ async function runSimulation(projectPath: string, options: SimulateOptions, comm
 
     if (scenario != null) {
       promises.push(scenario.start(client));
-    } else if (gdbPort == null) {
+    } else if (!gdbBoards.length) {
       await client.simResume();
     }
 
@@ -627,8 +694,9 @@ async function runSimulation(projectPath: string, options: SimulateOptions, comm
       console.log(heapMonitor.summary());
     }
 
-    rfc2217Server?.dispose();
-    gdbServer?.dispose();
+    for (const server of [...rfc2217Servers.values(), ...gdbServers]) {
+      server.dispose();
+    }
     client.close();
   }
 }

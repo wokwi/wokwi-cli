@@ -1,7 +1,9 @@
 import { parse as tomlParse } from '@iarna/toml';
 import type { WokwiTOML } from './WokwiConfig.js';
+import { validateMCUConfig } from './mcu/config.js';
 import { validateSDCardConfig } from './sdcard/config.js';
 
+/** Parses and validates wokwi.toml; returns the config and its warnings */
 export async function parseConfig(data: string, _configRoot: string) {
   const tomlSource = data.replace(/\r\n/g, '\n');
   try {
@@ -13,7 +15,8 @@ export async function parseConfig(data: string, _configRoot: string) {
         throw new Error(`Unsupported wokwi.toml version: ${wokwi.version}`);
       }
 
-      if (typeof wokwi.firmware !== 'string') {
+      const warnings = wokwiConfig.mcu != null ? validateMCUConfig(wokwi, wokwiConfig.mcu) : [];
+      if (wokwiConfig.mcu == null && typeof wokwi.firmware !== 'string') {
         throw new Error('Firmware path must be a string');
       }
       if (wokwi.elf != null && typeof wokwi.elf !== 'string') {
@@ -28,7 +31,7 @@ export async function parseConfig(data: string, _configRoot: string) {
         );
       }
 
-      return wokwiConfig;
+      return { config: wokwiConfig, warnings };
     }
     throw new Error('Missing `[wokwi]` section in wokwi.toml');
   } catch (err: any) {

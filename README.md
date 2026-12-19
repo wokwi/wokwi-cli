@@ -118,6 +118,29 @@ For example, to run a test against a fixture and keep whatever the firmware wrot
 wokwi-cli . --sdcard tests/fixtures/sd --sdcard-out build/sd-out --expect-text "config saved"
 ```
 
+### Multiple boards
+
+A diagram with two ESP32-family boards runs both on one simulated clock when `wokwi.toml` has a `[[mcu]]` entry for every board, the diagram's first board first. The board keys move from `[wokwi]` into the entries:
+
+```toml
+[wokwi]
+version = 1
+
+[[mcu]]
+part = 'esp1'                          # diagram part id
+firmware = 'sender/build/flasher_args.json'
+elf = 'sender/build/sender.elf'
+gdbServerPort = 3333                   # optional, like rfc2217ServerPort
+
+[[mcu]]
+part = 'esp2'
+firmware = 'receiver/build/flasher_args.json'
+```
+
+The first board's serial output goes to stdout as usual; every other board's is printed as whole lines prefixed with its part id, such as `[esp2] ready`. While the first board is in the middle of a line, the other boards' lines wait until it ends the line (or 200 ms pass), so lines never mix, but their order across boards is not guaranteed. `--expect-text` matches the first board's output, `--fail-text` matches every board's, and `--serial-log-file`, `--coverage-file` and the heap monitor cover the first board only. `--elf <part>=<path>` replaces one board's firmware (repeatable).
+
+The diagram's serial monitor (`$serialMonitor`), if wired, must connect to the first board.
+
 ## Configuration Wizard
 
 To generate a `wokwi.toml` and a default `diagram.json` files for your project, run:

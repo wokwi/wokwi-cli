@@ -20,16 +20,31 @@ export interface WokwiTOMLSDCard {
   writeback?: boolean;
 }
 
+/**
+ * `[[mcu]]` section: a board of a multi-board diagram. With `[[mcu]]`, every board of the diagram
+ * has an entry, the diagram's first board first, and `[wokwi]` keeps only the global keys.
+ */
+export interface WokwiTOMLMCU {
+  /** Diagram part id of the board */
+  part: string;
+  firmware: string;
+  elf?: string;
+  gdbServerPort?: number;
+  rfc2217ServerPort?: number;
+}
+
 export interface WokwiTOML {
   wokwi: {
     version: number;
-    firmware: string;
+    /** Absent when the file has `[[mcu]]` entries */
+    firmware?: string;
     elf?: string;
     gdbServerPort?: number;
     rfc2217ServerPort?: number;
   };
   chip?: WokwiTOMLChip[];
   sdcard?: WokwiTOMLSDCard[];
+  mcu?: WokwiTOMLMCU[];
 }
 
 export interface WokwiTOMLConfig {

@@ -2,6 +2,7 @@ import {
   APIClient,
   SerialMonitorDataPayload,
   type APIEvent,
+  type APIHello,
   type VCDReadResponse,
 } from '@wokwi/client';
 import { existsSync, readFileSync, writeFileSync } from 'fs';
@@ -9,11 +10,13 @@ import path from 'path';
 import { parseConfig } from '../config.js';
 import { DEFAULT_SERVER } from '../constants.js';
 import { loadChips } from '../loadChips.js';
+import { resolveMCUs } from '../mcu/config.js';
+import { requireMultiMCUServer, uploadMCUs } from '../mcu/upload.js';
 import { readVersion } from '../readVersion.js';
 import { resolveSDCards, type SDCardSource } from '../sdcard/config.js';
 import { uploadSDCards, writeBackSDCards } from '../sdcard/upload.js';
 import { WebSocketTransport } from '../transport/WebSocketTransport.js';
-import { uploadFirmware } from '../uploadFirmware.js';
+import { uploadELF, uploadFirmware } from '../uploadFirmware.js';
 
 export interface StartSimulationOptions {
   /** SD card contents: a folder or a raw .img file, relative to the project directory */
@@ -31,6 +34,8 @@ export interface SimulationStatus {
 
 export class SimulationManager {
   private client?: APIClient;
+  /** The `features` of the server's hello */
+  private serverFeatures: string[] = [];
   private isConnected = false;
   private currentProject?: string;
   private serialBuffer: string[] = [];
@@ -51,26 +56,31 @@ export class SimulationManager {
 
     const { sha, version } = readVersion();
     const transport = new WebSocketTransport(this.token, DEFAULT_SERVER, version, sha);
-    this.client = new APIClient(transport);
+    const client = new APIClient(transport);
+    const hello = new Promise<APIHello>((resolve, reject) => {
+      client.onConnected = resolve;
+      client.onError = (error) => {
+        this.isConnected = false;
+        const apiError = new Error(`API Error: ${error.message}`);
+        reject(apiError);
+        throw apiError;
+      };
+    });
 
-    this.client.onConnected = (hello) => {
-      this.isConnected = true;
-      if (!this.quiet) {
-        console.error(`Connected to Wokwi Simulation API ${hello.appVersion}`);
-      }
-    };
-
-    this.client.onError = (error) => {
-      this.isConnected = false;
-      throw new Error(`API Error: ${error.message}`);
-    };
-
-    this.client.listen('serial-monitor:data', (event: APIEvent<SerialMonitorDataPayload>) => {
+    client.listen('serial-monitor:data', (event: APIEvent<SerialMonitorDataPayload>) => {
       const { bytes } = event.payload;
       this.addToSerialBuffer(String.fromCharCode(...bytes));
     });
 
-    await this.client.connected;
+    await client.connected;
+    const { appVersion, features } = await hello;
+    this.isConnected = true;
+    this.serverFeatures = features ?? [];
+    if (!this.quiet) {
+      console.error(`Connected to Wokwi Simulation API ${appVersion}`);
+    }
+    // Set once connected, so a failed connect() is retried by the next startSimulation()
+    this.client = client;
   }
 
   private addToSerialBuffer(text: string) {
@@ -81,8 +91,8 @@ export class SimulationManager {
   }
 
   /**
-   * Starts (or replaces) the simulation. Returns the write-back messages of the previous
-   * simulation's SD cards, which are persisted before they are replaced.
+   * Starts (or replaces) the simulation. Returns the wokwi.toml warnings and the write-back
+   * messages of the previous simulation's SD cards, which are persisted before they are replaced.
    */
   async startSimulation(
     projectPath?: string,
@@ -107,17 +117,23 @@ export class SimulationManager {
     }
 
     const configData = readFileSync(configPath, 'utf8');
-    const config = await parseConfig(configData, targetDir);
+    const { config, warnings } = await parseConfig(configData, targetDir);
     const diagram = readFileSync(diagramFilePath, 'utf8');
 
-    const firmwarePath = path.join(targetDir, config.wokwi.firmware);
-    if (!existsSync(firmwarePath)) {
-      throw new Error(`Firmware file not found: ${firmwarePath}`);
-    }
-
-    const elfPath = config.wokwi.elf ? path.join(targetDir, config.wokwi.elf) : null;
-    if (elfPath && !existsSync(elfPath)) {
-      throw new Error(`ELF file not found: ${elfPath}`);
+    const mcus = resolveMCUs(targetDir, config.mcu, { elf: [] });
+    const boards = mcus ?? [
+      {
+        firmware: path.join(targetDir, config.wokwi.firmware!),
+        elf: config.wokwi.elf ? path.join(targetDir, config.wokwi.elf) : undefined,
+      },
+    ];
+    for (const { firmware, elf } of boards) {
+      if (!existsSync(firmware)) {
+        throw new Error(`Firmware file not found: ${firmware}`);
+      }
+      if (elf && !existsSync(elf)) {
+        throw new Error(`ELF file not found: ${elf}`);
+      }
     }
 
     const chips = loadChips(config.chip ?? [], targetDir);
@@ -135,12 +151,17 @@ export class SimulationManager {
     if (!this.client) {
       throw new Error('Not connected to API');
     }
-    await this.client.fileUpload('diagram.json', diagram);
-    const firmwareParams = await uploadFirmware(this.client, firmwarePath);
-
-    if (elfPath) {
-      await this.client.fileUpload('firmware.elf', new Uint8Array(readFileSync(elfPath)));
+    if (mcus) {
+      requireMultiMCUServer(this.serverFeatures);
     }
+    await this.client.fileUpload('diagram.json', diagram);
+    const [{ firmware, elf }] = boards;
+    const firmwareParams = mcus
+      ? { mcus: await uploadMCUs(this.client, mcus) }
+      : {
+          ...(await uploadFirmware(this.client, firmware)),
+          elf: elf ? await uploadELF(this.client, elf) : undefined,
+        };
 
     for (const chip of chips) {
       await this.client.fileUpload(`${chip.name}.chip.json`, readFileSync(chip.jsonPath, 'utf-8'));
@@ -156,14 +177,13 @@ export class SimulationManager {
     await this.client.serialMonitorListen();
     await this.client.simStart({
       ...firmwareParams,
-      elf: elfPath ? 'firmware.elf' : undefined,
       chips: chips.map((chip) => chip.name),
       sdcards: sdcardUpload.params.length ? sdcardUpload.params : undefined,
     });
 
     this.currentProject = targetDir;
     this.sdcards = sdcards;
-    return writeBack;
+    return [...warnings.map((warning) => `Warning: wokwi.toml: ${warning}`), ...writeBack];
   }
 
   /**
